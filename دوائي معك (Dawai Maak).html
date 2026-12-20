@@ -1,0 +1,1644 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>دوائي معك</title>
+  <!-- Tailwind CSS CDN -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Arabic Google Font: Cairo -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Cairo', 'Tahoma', 'Arial', 'sans-serif'],
+          },
+          colors: {
+            brand: {
+              DEFAULT: '#1B7A43',
+              dark: '#12572F',
+              soft: '#E5F4EB',
+            },
+            surface: {
+              bg: '#F5F7F6',
+              card: '#FFFFFF',
+            },
+            status: {
+              confirmed: '#1E8E3E',
+              pending: '#E37400',
+              unconfirmed: '#C5221F',
+            }
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    body {
+      font-family: 'Cairo', Tahoma, Arial, sans-serif;
+      background-color: #E8ECEA;
+      -webkit-tap-highlight-color: transparent;
+    }
+    /* Custom subtle scrollbar */
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 10px; }
+    @keyframes pulseRing {
+      0% { transform: scale(0.95); opacity: 0.7; }
+      70% { transform: scale(1.12); opacity: 0; }
+      100% { transform: scale(0.95); opacity: 0; }
+    }
+    .pulse-ring {
+      animation: pulseRing 1.8s infinite;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex justify-center items-start md:py-6">
+
+  <!-- Main Mobile App Shell (Full viewport on mobile, Android phone frame on desktop) -->
+  <div id="app-shell" class="w-full max-w-md min-h-screen md:min-h-[820px] md:max-h-[880px] md:rounded-[32px] md:shadow-2xl md:border md:border-gray-200 bg-surface-bg flex flex-col relative overflow-hidden">
+    <!-- Dynamic Screen Container -->
+    <div id="screen-root" class="flex-1 flex flex-col overflow-y-auto"></div>
+
+    <!-- Custom Toast Banner -->
+    <div id="toast-container" class="fixed md:absolute bottom-6 left-4 right-4 z-50 pointer-events-none flex justify-center transition-all duration-300 opacity-0 translate-y-4">
+      <div id="toast-message" class="bg-gray-900 text-white px-5 py-3.5 rounded-2xl shadow-lg text-base font-semibold text-center max-w-sm"></div>
+    </div>
+
+    <!-- Custom Modal Dialog (Replaces alert/confirm) -->
+    <div id="modal-overlay" class="hidden fixed md:absolute inset-0 bg-black/50 z-50 flex items-center justify-center p-5 backdrop-blur-xs">
+      <div class="bg-white rounded-3xl p-6 w-full max-w-sm shadow-2xl space-y-4">
+        <h3 id="modal-title" class="text-xl font-bold text-gray-900"></h3>
+        <p id="modal-body" class="text-base text-gray-700 leading-relaxed"></p>
+        <div id="modal-actions" class="flex gap-3 pt-2"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Application Script (Firebase + Graceful In-Memory Fallback) -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, collection, doc, setDoc, updateDoc, deleteDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // =========================================================================
+    // 1. CONSTANTS & SAFETY TEXT
+    // =========================================================================
+    const EXACT_FAMILY_ALERT_MSG =
+      "تنبيه من تطبيق دوائي معك: لم يؤكد المريض تناول دوائه في الموعد المحدد. يرجى التواصل معه للاطمئنان عليه.";
+    const HONEST_DELIVERY_STATUS =
+      "تنبيه داخل التطبيق — يتطلب إرسال SMS/واتساب ربط الخادم (Twilio / WhatsApp API)";
+    const ARABIC_DAYS = [
+      { id: 1, label: "الإثنين" },
+      { id: 2, label: "الثلاثاء" },
+      { id: 3, label: "الأربعاء" },
+      { id: 4, label: "الخميس" },
+      { id: 5, label: "الجمعة" },
+      { id: 6, label: "السبت" },
+      { id: 7, label: "الأحد" }
+    ];
+
+    // =========================================================================
+    // 2. APPLICATION STATE & FIREBASE BRIDGE
+    // =========================================================================
+    const state = {
+      screen: "splash",
+      selectedRegisterRole: "PATIENT",
+      editingMedId: null,
+      activeReminderEventId: null,
+      lastConfirmedEventId: null,
+      selectedHistoryPeriod: "DAILY", // DAILY, WEEKLY, MONTHLY
+      selectedFamilyPatientId: null,
+      generatedInviteCode: null,
+      // Auth & Cloud status
+      firebaseReady: false,
+      fbUser: null,
+      currentUser: null, // { id, fullName, email, password, phone, role }
+      // Collections
+      users: [],
+      medications: [],
+      doseEvents: [],
+      familyLinks: [],
+      invitations: [],
+      alerts: [],
+      // Runtime timers
+      reminderInterval: null,
+      scheduleCheckerInterval: null,
+      triggeredMinuteKeys: new Set(),
+      // Temporary form image preview
+      tempMedImage: null
+    };
+
+    let db = null;
+    let auth = null;
+    const appId = typeof __app_id !== "undefined" ? __app_id : "dawai-maak-app";
+
+    function colRef(name) {
+      return collection(db, "artifacts", appId, "public", "data", name);
+    }
+    function docRef(name, id) {
+      return doc(db, "artifacts", appId, "public", "data", name, id);
+    }
+
+    async function initCloud() {
+      try {
+        if (typeof __firebase_config === "undefined" || !__firebase_config) return;
+        const firebaseConfig = JSON.parse(__firebase_config);
+        const app = initializeApp(firebaseConfig);
+        auth = getAuth(app);
+        db = getFirestore(app);
+
+        if (typeof __initial_auth_token !== "undefined" && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+
+        state.fbUser = auth.currentUser;
+        if (!state.fbUser) return;
+        state.firebaseReady = true;
+
+        // Subscribe to simple collections (No compound queries; sort/filter in JS)
+        const syncList = (colName, targetKey) => {
+          onSnapshot(
+            colRef(colName),
+            (snap) => {
+              state[targetKey] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+              // Keep currentUser fresh if updated
+              if (targetKey === "users" && state.currentUser) {
+                const fresh = state.users.find((u) => u.id === state.currentUser.id);
+                if (fresh) state.currentUser = fresh;
+              }
+              if (state.screen !== "splash") render();
+            },
+            (err) => {
+              console.warn("Firestore sync fallback:", err?.message || err);
+            }
+          );
+        };
+
+        syncList("dawai_users", "users");
+        syncList("dawai_medications", "medications");
+        syncList("dawai_dose_events", "doseEvents");
+        syncList("dawai_family_links", "familyLinks");
+        syncList("dawai_invitations", "invitations");
+        syncList("dawai_alerts", "alerts");
+      } catch (e) {
+        console.warn("Running in local in-memory mode:", e?.message || e);
+        state.firebaseReady = false;
+      }
+    }
+
+    // Unified CRUD helpers (Firestore + immediate in-memory state)
+    async function saveRecord(colName, stateKey, record) {
+      const idx = state[stateKey].findIndex((r) => r.id === record.id);
+      if (idx >= 0) state[stateKey][idx] = record;
+      else state[stateKey].unshift(record);
+
+      if (state.firebaseReady && state.fbUser) {
+        try {
+          await setDoc(docRef(colName, record.id), record);
+        } catch (e) {
+          console.warn("Cloud write error:", e);
+        }
+      }
+    }
+
+    async function updateRecord(colName, stateKey, id, patch) {
+      const idx = state[stateKey].findIndex((r) => r.id === id);
+      if (idx >= 0) state[stateKey][idx] = { ...state[stateKey][idx], ...patch };
+
+      if (state.firebaseReady && state.fbUser) {
+        try {
+          await updateDoc(docRef(colName, id), patch);
+        } catch (e) {
+          console.warn("Cloud update error:", e);
+        }
+      }
+    }
+
+    async function deleteRecord(colName, stateKey, id) {
+      state[stateKey] = state[stateKey].filter((r) => r.id !== id);
+      if (state.firebaseReady && state.fbUser) {
+        try {
+          await deleteDoc(docRef(colName, id));
+        } catch (e) {
+          console.warn("Cloud delete error:", e);
+        }
+      }
+    }
+
+    // =========================================================================
+    // 3. AUDIO CHIME, NOTIFICATIONS, TOASTS & MODALS
+    // =========================================================================
+    function playReminderChime() {
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const notes = [523.25, 659.25, 783.99]; // C5, E5, G5 gentle chime
+        notes.forEach((freq, i) => {
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = "sine";
+          osc.frequency.setValueAtTime(freq, ctx.currentTime + i * 0.18);
+          gain.gain.setValueAtTime(0.001, ctx.currentTime + i * 0.18);
+          gain.gain.exponentialRampToValueAtTime(0.18, ctx.currentTime + i * 0.18 + 0.04);
+          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + i * 0.18 + 0.45);
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start(ctx.currentTime + i * 0.18);
+          osc.stop(ctx.currentTime + i * 0.18 + 0.48);
+        });
+      } catch (_) {}
+    }
+
+    function sendBrowserNotification(title, body) {
+      try {
+        if ("Notification" in window && Notification.permission === "granted") {
+          new Notification(title, { body, dir: "rtl", lang: "ar" });
+        }
+      } catch (_) {}
+    }
+
+    function requestBrowserNotificationPermission() {
+      try {
+        if ("Notification" in window && Notification.permission === "default") {
+          Notification.requestPermission();
+        }
+      } catch (_) {}
+    }
+
+    let toastTimer = null;
+    function showToast(message) {
+      const container = document.getElementById("toast-container");
+      const textEl = document.getElementById("toast-message");
+      textEl.textContent = message;
+      container.classList.remove("opacity-0", "translate-y-4");
+      container.classList.add("opacity-100", "translate-y-0");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        container.classList.add("opacity-0", "translate-y-4");
+        container.classList.remove("opacity-100", "translate-y-0");
+      }, 3200);
+    }
+
+    function showModal({ title, body, confirmText, cancelText, danger = false, onConfirm }) {
+      const overlay = document.getElementById("modal-overlay");
+      document.getElementById("modal-title").textContent = title;
+      document.getElementById("modal-body").textContent = body;
+      const actions = document.getElementById("modal-actions");
+      actions.innerHTML = "";
+
+      if (cancelText) {
+        const cancelBtn = document.createElement("button");
+        cancelBtn.className = "flex-1 min-h-[52px] rounded-2xl border-2 border-gray-300 text-gray-800 font-bold text-base active:scale-95 transition";
+        cancelBtn.textContent = cancelText;
+        cancelBtn.onclick = () => overlay.classList.add("hidden");
+        actions.appendChild(cancelBtn);
+      }
+
+      const okBtn = document.createElement("button");
+      okBtn.className = `flex-1 min-h-[52px] rounded-2xl font-bold text-base text-white active:scale-95 transition ${danger ? "bg-status-unconfirmed" : "bg-brand"}`;
+      okBtn.textContent = confirmText || "حسناً";
+      okBtn.onclick = () => {
+        overlay.classList.add("hidden");
+        if (onConfirm) onConfirm();
+      };
+      actions.appendChild(okBtn);
+      overlay.classList.remove("hidden");
+    }
+
+    // =========================================================================
+    // 4. FORMATTING & UTILITY HELPERS
+    // =========================================================================
+    function uid(prefix = "id") {
+      return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    }
+
+    function formatArabicTime(ms) {
+      if (!ms) return "—";
+      try {
+        return new Date(ms).toLocaleTimeString("ar-EG", { hour: "2-digit", minute: "2-digit" });
+      } catch (_) {
+        return new Date(ms).toTimeString().slice(0, 5);
+      }
+    }
+
+    function formatArabicDateTime(ms) {
+      if (!ms) return "—";
+      try {
+        return new Date(ms).toLocaleString("ar-EG", {
+          year: "numeric", month: "short", day: "numeric",
+          hour: "2-digit", minute: "2-digit"
+        });
+      } catch (_) {
+        return new Date(ms).toLocaleString();
+      }
+    }
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function statusBadgeHtml(status) {
+      if (status === "CONFIRMED") {
+        return `<span class="inline-flex items-center px-3 py-1.5 rounded-xl text-sm font-bold bg-green-100 text-status-confirmed">تم التأكيد</span>`;
+      }
+      if (status === "UNCONFIRMED") {
+        return `<span class="inline-flex items-center px-3 py-1.5 rounded-xl text-sm font-bold bg-red-100 text-status-unconfirmed">لم يتم التأكيد</span>`;
+      }
+      return `<span class="inline-flex items-center px-3 py-1.5 rounded-xl text-sm font-bold bg-amber-100 text-status-pending">بانتظار التأكيد</span>`;
+    }
+
+    function generateSecureCode() {
+      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      let code = "";
+      for (let i = 0; i < 8; i++) {
+        code += chars[Math.floor(Math.random() * chars.length)];
+      }
+      return `${code.slice(0, 4)}-${code.slice(4)}`;
+    }
+
+    // =========================================================================
+    // 5. REMINDER ENGINE & 15-MINUTE TIMEOUT LOGIC
+    // =========================================================================
+    async function triggerDoseReminder(med, scheduledTimeLabel = null) {
+      if (!state.currentUser) return;
+      const now = Date.now();
+      const eventId = `dose_${med.id}_${now}`;
+      const newEvent = {
+        id: eventId,
+        patientId: med.patientId,
+        medicationId: med.id,
+        medicationName: med.name,
+        dosageText: med.dosageText,
+        scheduledTimeLabel: scheduledTimeLabel || (med.reminderTimes?.[0] || formatArabicTime(now)),
+        scheduledAt: now,
+        timeoutAt: now + 15 * 60 * 1000, // Exact 15-minute window
+        status: "PENDING",
+        confirmedAt: null,
+        alertStatus: "SCHEDULED",
+        alertSent: false
+      };
+
+      await saveRecord("dawai_dose_events", "doseEvents", newEvent);
+      state.activeReminderEventId = eventId;
+      playReminderChime();
+      sendBrowserNotification("حان موعد الدواء: " + med.name, "الجرعة الموصوفة: " + med.dosageText);
+      navigate("medication_reminder");
+    }
+
+    async function confirmDoseTaken(eventId) {
+      const ev = state.doseEvents.find((e) => e.id === eventId);
+      if (!ev) return;
+      const now = Date.now();
+      await updateRecord("dawai_dose_events", "doseEvents", eventId, {
+        status: "CONFIRMED",
+        confirmedAt: now,
+        alertStatus: ev.alertSent ? "SENT" : "CANCELLED"
+      });
+      state.lastConfirmedEventId = eventId;
+      state.activeReminderEventId = null;
+      navigate("medication_confirmed");
+    }
+
+    async function handleDoseTimeout(eventId) {
+      const ev = state.doseEvents.find((e) => e.id === eventId);
+      // Idempotency guard: never send duplicate alerts or alert a confirmed dose
+      if (!ev || ev.status === "CONFIRMED" || ev.alertSent === true) return;
+
+      await updateRecord("dawai_dose_events", "doseEvents", eventId, {
+        status: "UNCONFIRMED",
+        alertStatus: "IN_APP_ALERTED",
+        alertSent: true,
+        alertProcessedAt: Date.now()
+      });
+
+      // Find approved family links with notifications enabled
+      const approvedLinks = state.familyLinks.filter(
+        (l) => l.patientId === ev.patientId && l.status === "APPROVED" && l.notificationsEnabled !== false
+      );
+
+      const alertRecord = {
+        id: `alert_${eventId}`, // Deterministic ID prevents duplicates
+        doseEventId: eventId,
+        patientId: ev.patientId,
+        message: EXACT_FAMILY_ALERT_MSG, // Strictly NO medication name or sensitive medical details
+        deliveryStatus: HONEST_DELIVERY_STATUS,
+        targetChannels: approvedLinks.map((l) => l.channels || "SMS"),
+        createdAt: Date.now()
+      };
+
+      await saveRecord("dawai_alerts", "alerts", alertRecord);
+      showToast("انتهت مهلة ١٥ دقيقة — تم تسجيل تنبيه العائلة داخل التطبيق");
+      render();
+    }
+
+    // Background loop: checks scheduled medication times & active 15-minute timeouts
+    function startBackgroundLoops() {
+      if (state.scheduleCheckerInterval) clearInterval(state.scheduleCheckerInterval);
+      state.scheduleCheckerInterval = setInterval(() => {
+        const now = Date.now();
+
+        // 1. Check any pending dose events whose 15-minute timeout expired
+        state.doseEvents.forEach((ev) => {
+          if (ev.status === "PENDING" && !ev.alertSent && ev.timeoutAt && now >= ev.timeoutAt) {
+            handleDoseTimeout(ev.id);
+          }
+        });
+
+        // 2. If logged in as Patient, check if any medication is due right now
+        if (state.currentUser && state.currentUser.role === "PATIENT") {
+          const d = new Date(now);
+          const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+          const isoDay = d.getDay() === 0 ? 7 : d.getDay();
+          const minuteBucket = Math.floor(now / 60000);
+
+          const myMeds = state.medications.filter((m) => m.patientId === state.currentUser.id);
+          myMeds.forEach((med) => {
+            const key = `${med.id}_${minuteBucket}`;
+            if (
+              !state.triggeredMinuteKeys.has(key) &&
+              (med.reminderTimes || []).includes(hhmm) &&
+              (med.daysOfWeek || []).includes(isoDay)
+            ) {
+              state.triggeredMinuteKeys.add(key);
+              triggerDoseReminder(med, hhmm);
+            }
+          });
+        }
+
+        // 3. Live countdown update on reminder screen
+        if (state.screen === "medication_reminder" && state.activeReminderEventId) {
+          const countdownEl = document.getElementById("reminder-countdown");
+          const ev = state.doseEvents.find((e) => e.id === state.activeReminderEventId);
+          if (countdownEl && ev) {
+            const remaining = Math.max(0, ev.timeoutAt - Date.now());
+            const mins = Math.floor(remaining / 60000);
+            const secs = Math.floor((remaining % 60000) / 1000);
+            countdownEl.textContent = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+          }
+        }
+      }, 1000);
+    }
+
+    // =========================================================================
+    // 6. NAVIGATION
+    // =========================================================================
+    function navigate(screenName) {
+      state.screen = screenName;
+      const root = document.getElementById("screen-root");
+      if (root) root.scrollTop = 0;
+      render();
+    }
+
+    // =========================================================================
+    // 7. TOP APP BAR HELPER
+    // =========================================================================
+    function topBarHtml(title, backTarget = null, rightActionHtml = "") {
+      return `
+        <header class="bg-brand text-white px-4 py-4 flex items-center justify-between shadow-sm sticky top-0 z-20">
+          <div class="flex items-center gap-3">
+            ${backTarget ? `
+              <button data-nav="${backTarget}" class="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center active:scale-95 transition" aria-label="رجوع">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7"/></svg>
+              </button>` : ""}
+            <h1 class="text-xl font-bold tracking-tight">${escapeHtml(title)}</h1>
+          </div>
+          <div>${rightActionHtml}</div>
+        </header>
+      `;
+    }
+
+    // =========================================================================
+    // 8. ALL 19 ARABIC SCREENS RENDERERS
+    // =========================================================================
+    function render() {
+      const root = document.getElementById("screen-root");
+      switch (state.screen) {
+        case "splash": root.innerHTML = renderSplash(); break;
+        case "welcome": root.innerHTML = renderWelcome(); break;
+        case "account_type": root.innerHTML = renderAccountType(); break;
+        case "register": root.innerHTML = renderRegister(); break;
+        case "login": root.innerHTML = renderLogin(); break;
+        case "patient_home": root.innerHTML = renderPatientHome(); break;
+        case "add_medication": root.innerHTML = renderMedicationForm(null); break;
+        case "edit_medication": {
+          const med = state.medications.find((m) => m.id === state.editingMedId) || null;
+          root.innerHTML = renderMedicationForm(med);
+          break;
+        }
+        case "medication_schedule": root.innerHTML = renderMedicationSchedule(); break;
+        case "medication_reminder": root.innerHTML = renderMedicationReminder(); break;
+        case "medication_confirmed": root.innerHTML = renderMedicationConfirmed(); break;
+        case "family_dashboard": root.innerHTML = renderFamilyDashboard(); break;
+        case "family_connect": root.innerHTML = renderFamilyConnect(); break;
+        case "invitation_code": root.innerHTML = renderInvitationCode(); break;
+        case "history": root.innerHTML = renderHistory(); break;
+        case "notification_settings": root.innerHTML = renderNotificationSettings(); break;
+        case "profile": root.innerHTML = renderProfile(); break;
+        case "privacy_policy": root.innerHTML = renderPrivacyPolicy(); break;
+        case "account_settings": root.innerHTML = renderAccountSettings(); break;
+        default: root.innerHTML = renderWelcome();
+      }
+      bindEvents();
+    }
+
+    // --- SCREEN 1: Splash ---
+    function renderSplash() {
+      return `
+        <div class="flex-1 bg-brand text-white flex flex-col items-center justify-center p-8 text-center">
+          <div class="w-28 h-28 rounded-[32px] bg-white/15 flex items-center justify-center mb-6 shadow-lg">
+            <svg class="w-16 h-16 text-white" fill="currentColor" viewBox="0 0 24 24">
+              <path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-2 10h-4v4h-2v-4H7v-2h4V7h2v4h4v2z"/>
+            </svg>
+          </div>
+          <h1 class="text-4xl font-extrabold mb-3">دوائي معك</h1>
+          <p class="text-lg text-green-100 leading-relaxed max-w-xs">رفيقك اليومي لتذكر مواعيد الأدوية وطمأنة عائلتك بكل سهولة</p>
+        </div>
+      `;
+    }
+
+    // --- SCREEN 2: Welcome ---
+    function renderWelcome() {
+      return `
+        <div class="flex-1 flex flex-col justify-between p-6 bg-surface-bg">
+          <div class="pt-10 flex flex-col items-center text-center">
+            <div class="w-24 h-24 rounded-3xl bg-brand-soft flex items-center justify-center mb-6 shadow-sm">
+              <svg class="w-14 h-14 text-brand" fill="currentColor" viewBox="0 0 24 24">
+                <path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-2 10h-4v4h-2v-4H7v-2h4V7h2v4h4v2z"/>
+              </svg>
+            </div>
+            <h1 class="text-3xl font-extrabold text-brand mb-3">أهلاً بك في دوائي معك</h1>
+            <p class="text-lg text-gray-700 leading-relaxed max-w-sm">
+              تطبيق عربي مصمم بعناية لمساعدة المرضى وكبار السن على تذكر مواعيد أدويتهم، وإتاحة المتابعة المطمئنة لأفراد العائلة.
+            </p>
+          </div>
+
+          <div class="space-y-3 pb-4">
+            <button data-nav="account_type" class="w-full min-h-[58px] rounded-2xl bg-brand text-white text-xl font-bold shadow-md active:scale-[0.98] transition">
+              إنشاء حساب جديد
+            </button>
+            <button data-nav="login" class="w-full min-h-[58px] rounded-2xl bg-white border-2 border-brand text-brand text-xl font-bold active:scale-[0.98] transition">
+              تسجيل الدخول
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    // --- SCREEN 3: Account Type Selection ---
+    function renderAccountType() {
+      return `
+        ${topBarHtml("اختيار نوع الحساب", "welcome")}
+        <div class="p-5 space-y-5 flex-1">
+          <p class="text-lg font-semibold text-gray-800">اختر نوع الحساب المناسب لاستخدامك:</p>
+
+          <button data-pick-role="PATIENT" class="w-full text-right bg-white p-5 rounded-3xl shadow-sm border-2 border-transparent hover:border-brand active:scale-[0.99] transition flex items-center gap-4">
+            <div class="w-16 h-16 rounded-2xl bg-brand-soft text-brand flex items-center justify-center shrink-0">
+              <svg class="w-9 h-9" fill="currentColor" viewBox="0 0 24 24"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>
+            </div>
+            <div>
+              <h2 class="text-xl font-bold text-brand mb-1">حساب مريض</h2>
+              <p class="text-base text-gray-600 leading-snug">إضافة الأدوية، استلام التذكيرات، وتأكيد تناول الجرعة بضغطة زر كبيرة.</p>
+            </div>
+          </button>
+
+          <button data-pick-role="FAMILY" class="w-full text-right bg-white p-5 rounded-3xl shadow-sm border-2 border-transparent hover:border-brand active:scale-[0.99] transition flex items-center gap-4">
+            <div class="w-16 h-16 rounded-2xl bg-brand-soft text-brand flex items-center justify-center shrink-0">
+              <svg class="w-9 h-9" fill="currentColor" viewBox="0 0 24 24"><path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/></svg>
+            </div>
+            <div>
+              <h2 class="text-xl font-bold text-brand mb-1">حساب أحد أفراد العائلة</h2>
+              <p class="text-base text-gray-600 leading-snug">الارتباط بحساب المريض بموافقته ومتابعة تأكيدات الأدوية والتنبيهات.</p>
+            </div>
+          </button>
+        </div>
+      `;
+    }
+
+    // --- SCREEN 4: Registration ---
+    function renderRegister() {
+      const roleTitle = state.selectedRegisterRole === "FAMILY" ? "حساب أحد أفراد العائلة" : "حساب مريض";
+      return `
+        ${topBarHtml("إنشاء " + roleTitle, "account_type")}
+        <form id="register-form" class="p-5 space-y-4 flex-1">
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">الاسم الكامل</label>
+            <input name="fullName" required type="text" placeholder="مثال: عبدالله محمد" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg focus:outline-none focus:border-brand" />
+          </div>
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">رقم الهاتف مع رمز الدولة</label>
+            <input name="phone" required type="tel" dir="ltr" placeholder="+966500000000" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg text-right focus:outline-none focus:border-brand" />
+          </div>
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">البريد الإلكتروني</label>
+            <input name="email" required type="email" dir="ltr" placeholder="name@example.com" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg text-right focus:outline-none focus:border-brand" />
+          </div>
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">كلمة المرور (٦ أحرف على الأقل)</label>
+            <input name="password" required minlength="6" type="password" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg focus:outline-none focus:border-brand" />
+          </div>
+          <div class="pt-2">
+            <button type="submit" class="w-full min-h-[58px] rounded-2xl bg-brand text-white text-xl font-bold shadow-md active:scale-[0.98] transition">
+              إنشاء الحساب
+            </button>
+          </div>
+        </form>
+      `;
+    }
+
+    // --- SCREEN 5: Login ---
+    function renderLogin() {
+      return `
+        ${topBarHtml("تسجيل الدخول", "welcome")}
+        <form id="login-form" class="p-5 space-y-5 flex-1">
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">البريد الإلكتروني</label>
+            <input name="email" required type="email" dir="ltr" placeholder="name@example.com" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg text-right focus:outline-none focus:border-brand" />
+          </div>
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">كلمة المرور</label>
+            <input name="password" required type="password" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg focus:outline-none focus:border-brand" />
+          </div>
+          <button type="submit" class="w-full min-h-[58px] rounded-2xl bg-brand text-white text-xl font-bold shadow-md active:scale-[0.98] transition">
+            دخول
+          </button>
+          <button type="button" data-nav="account_type" class="w-full min-h-[52px] rounded-2xl text-brand font-bold text-lg">
+            ليس لديك حساب؟ إنشاء حساب جديد
+          </button>
+        </form>
+      `;
+    }
+
+    // --- SCREEN 6: Patient Home ---
+    function renderPatientHome() {
+      const user = state.currentUser;
+      const myMeds = state.medications.filter((m) => m.patientId === user.id);
+      const pendingEvent = state.doseEvents.find((e) => e.patientId === user.id && e.status === "PENDING");
+      const pendingFamilyCount = state.familyLinks.filter((l) => l.patientId === user.id && l.status === "PENDING_APPROVAL").length;
+
+      const profileBtn = `
+        <button data-nav="profile" class="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center active:scale-95 transition" aria-label="الملف الشخصي">
+          <svg class="w-6 h-6" fill="currentColor" viewBox="0 0 24 24"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>
+        </button>`;
+
+      return `
+        ${topBarHtml("مرحباً، " + user.fullName, null, profileBtn)}
+        <div class="p-4 space-y-4 flex-1 pb-24">
+          ${pendingEvent ? `
+            <div class="bg-brand-soft border-2 border-brand rounded-3xl p-4 space-y-3 shadow-sm">
+              <div class="flex items-center justify-between">
+                <span class="text-lg font-extrabold text-brand-dark">جرعة بانتظار التأكيد الآن</span>
+                ${statusBadgeHtml("PENDING")}
+              </div>
+              <p class="text-lg font-bold text-gray-900">${escapeHtml(pendingEvent.medicationName)} — ${escapeHtml(pendingEvent.dosageText)}</p>
+              <button data-open-reminder="${pendingEvent.id}" class="w-full min-h-[56px] rounded-2xl bg-brand text-white text-xl font-bold shadow active:scale-[0.98] transition">
+                فتح شاشة التأكيد (أخذت الدواء)
+              </button>
+            </div>
+          ` : ""}
+
+          <!-- Quick Navigation Grid -->
+          <div class="grid grid-cols-3 gap-2.5">
+            <button data-nav="medication_schedule" class="min-h-[60px] bg-white rounded-2xl shadow-sm border border-gray-100 flex flex-col items-center justify-center p-2 font-bold text-brand active:scale-95 transition">
+              <span class="text-base">الجدول</span>
+            </button>
+            <button data-nav="history" class="min-h-[60px] bg-white rounded-2xl shadow-sm border border-gray-100 flex flex-col items-center justify-center p-2 font-bold text-brand active:scale-95 transition">
+              <span class="text-base">السجل</span>
+            </button>
+            <button data-nav="invitation_code" class="min-h-[60px] bg-white rounded-2xl shadow-sm border border-gray-100 flex flex-col items-center justify-center p-2 font-bold text-brand relative active:scale-95 transition">
+              <span class="text-base">العائلة</span>
+              ${pendingFamilyCount > 0 ? `<span class="absolute -top-1.5 -left-1.5 bg-status-unconfirmed text-white text-xs font-bold w-6 h-6 rounded-full flex items-center justify-center">${pendingFamilyCount}</span>` : ""}
+            </button>
+          </div>
+
+          <div class="flex items-center justify-between pt-1">
+            <h2 class="text-xl font-extrabold text-gray-900">أدويتي (${myMeds.length})</h2>
+            <button data-nav="notification_settings" class="text-brand font-bold text-base underline">إعدادات التنبيه</button>
+          </div>
+
+          ${myMeds.length === 0 ? `
+            <div class="bg-white rounded-3xl p-8 text-center shadow-sm space-y-2">
+              <p class="text-xl font-bold text-gray-800">لا توجد أدوية مضافة بعد</p>
+              <p class="text-base text-gray-600">اضغط على زر «إضافة دواء» بالأسفل لجدولة تذكيراتك.</p>
+            </div>
+          ` : myMeds.map((med) => `
+            <div class="bg-white rounded-3xl p-4 shadow-sm border border-gray-100 space-y-3">
+              <div class="flex items-start gap-3">
+                ${med.imageData ? `<img src="${med.imageData}" alt="صورة الدواء" class="w-16 h-16 rounded-2xl object-cover border border-gray-200 shrink-0" />` : `
+                  <div class="w-14 h-14 rounded-2xl bg-brand-soft text-brand flex items-center justify-center shrink-0">
+                    <svg class="w-8 h-8" fill="currentColor" viewBox="0 0 24 24"><path d="M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-2 10h-4v4h-2v-4H7v-2h4V7h2v4h4v2z"/></svg>
+                  </div>`}
+                <div class="flex-1 min-w-0">
+                  <h3 class="text-xl font-extrabold text-brand truncate">${escapeHtml(med.name)}</h3>
+                  <p class="text-base font-semibold text-gray-800">الجرعة: ${escapeHtml(med.dosageText)}</p>
+                  <p class="text-sm text-gray-600 mt-0.5">المواعيد: ${escapeHtml((med.reminderTimes || []).join(" ، "))}</p>
+                  ${med.notes ? `<p class="text-sm text-gray-500 mt-1">ملاحظات: ${escapeHtml(med.notes)}</p>` : ""}
+                </div>
+              </div>
+              <div class="flex gap-2 pt-1">
+                <button data-trigger-med="${med.id}" class="flex-1 min-h-[48px] rounded-xl bg-brand-soft text-brand-dark font-bold text-base active:scale-95 transition">
+                  تفعيل التذكير الآن
+                </button>
+                <button data-edit-med="${med.id}" class="px-4 min-h-[48px] rounded-xl border border-gray-300 text-gray-800 font-bold text-base active:scale-95 transition">
+                  تعديل
+                </button>
+                <button data-delete-med="${med.id}" class="px-4 min-h-[48px] rounded-xl bg-red-50 text-status-unconfirmed font-bold text-base active:scale-95 transition">
+                  حذف
+                </button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+
+        <!-- Floating Add Medication Button -->
+        <div class="sticky bottom-0 p-4 bg-gradient-to-t from-surface-bg via-surface-bg to-transparent">
+          <button data-nav="add_medication" class="w-full min-h-[58px] rounded-2xl bg-brand text-white text-xl font-bold shadow-lg active:scale-[0.98] transition flex items-center justify-center gap-2">
+            <span class="text-2xl leading-none">+</span>
+            <span>إضافة دواء جديد</span>
+          </button>
+        </div>
+      `;
+    }
+
+    // --- SCREENS 7 & 8: Add / Edit Medication ---
+    function renderMedicationForm(existing) {
+      const isEdit = Boolean(existing);
+      const selectedDays = existing?.daysOfWeek || [1, 2, 3, 4, 5, 6, 7];
+      const imgPreview = state.tempMedImage !== null ? state.tempMedImage : (existing?.imageData || "");
+
+      return `
+        ${topBarHtml(isEdit ? "تعديل الدواء" : "إضافة دواء جديد", "patient_home")}
+        <form id="med-form" data-med-id="${existing?.id || ""}" class="p-5 space-y-4 flex-1 pb-10">
+          <!-- Safety Notice -->
+          <div class="bg-brand-soft border border-brand/20 rounded-2xl p-4 text-sm font-semibold text-brand-dark leading-relaxed">
+            تنبيه هام: أدخل الجرعة والمواعيد تماماً كما وصفها طبيبك. تطبيق «دوائي معك» للتذكير فقط ولا يقترح أو يعدل الجرعات الطبية.
+          </div>
+
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">اسم الدواء</label>
+            <input name="name" required value="${escapeHtml(existing?.name || "")}" placeholder="مثال: منظم السكر" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg focus:outline-none focus:border-brand" />
+          </div>
+
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">الجرعة الموصوفة</label>
+            <input name="dosageText" required value="${escapeHtml(existing?.dosageText || "")}" placeholder="مثال: حبة واحدة ٥٠٠ ملغ" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg focus:outline-none focus:border-brand" />
+          </div>
+
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">أوقات التذكير اليومية (بصيغة ٢٤ ساعة مفصولة بفاصلة)</label>
+            <input name="reminderTimes" required dir="ltr" value="${escapeHtml((existing?.reminderTimes || ["08:00", "20:00"]).join(", "))}" placeholder="08:00, 20:00" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg text-right focus:outline-none focus:border-brand" />
+          </div>
+
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-2">أيام الأسبوع</label>
+            <div class="flex flex-wrap gap-2">
+              ${ARABIC_DAYS.map((d) => `
+                <label class="cursor-pointer">
+                  <input type="checkbox" name="days" value="${d.id}" ${selectedDays.includes(d.id) ? "checked" : ""} class="peer hidden" />
+                  <span class="inline-block px-3.5 py-2.5 rounded-xl border-2 border-gray-300 bg-white text-base font-bold text-gray-700 peer-checked:bg-brand peer-checked:text-white peer-checked:border-brand transition">
+                    ${d.label}
+                  </span>
+                </label>
+              `).join("")}
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-base font-bold text-gray-800 mb-1.5">تاريخ بداية العلاج</label>
+              <input name="startDate" type="date" value="${escapeHtml(existing?.startDate || new Date().toISOString().slice(0, 10))}" class="w-full min-h-[52px] px-3 rounded-2xl border border-gray-300 bg-white text-base" />
+            </div>
+            <div>
+              <label class="block text-base font-bold text-gray-800 mb-1.5">تاريخ نهاية العلاج</label>
+              <input name="endDate" type="date" value="${escapeHtml(existing?.endDate || "")}" class="w-full min-h-[52px] px-3 rounded-2xl border border-gray-300 bg-white text-base" />
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">صورة الدواء (اختياري)</label>
+            <input id="med-image-input" type="file" accept="image/*" class="w-full text-sm text-gray-700 file:ml-3 file:py-2.5 file:px-4 file:rounded-xl file:border-0 file:bg-brand-soft file:text-brand-dark file:font-bold" />
+            ${imgPreview ? `<img src="${imgPreview}" alt="معاينة الدواء" class="mt-3 w-24 h-24 rounded-2xl object-cover border border-gray-200" />` : ""}
+          </div>
+
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">ملاحظات إضافية (اختياري)</label>
+            <textarea name="notes" rows="2" placeholder="مثال: بعد وجبة الطعام" class="w-full p-4 rounded-2xl border border-gray-300 bg-white text-base focus:outline-none focus:border-brand">${escapeHtml(existing?.notes || "")}</textarea>
+          </div>
+
+          <button type="submit" class="w-full min-h-[58px] rounded-2xl bg-brand text-white text-xl font-bold shadow-md active:scale-[0.98] transition">
+            ${isEdit ? "حفظ التعديلات" : "حفظ الدواء وجدولة التذكيرات"}
+          </button>
+        </form>
+      `;
+    }
+
+    // --- SCREEN 9: Medication Schedule ---
+    function renderMedicationSchedule() {
+      const user = state.currentUser;
+      const myMeds = state.medications.filter((m) => m.patientId === user.id);
+      const scheduleItems = [];
+      myMeds.forEach((med) => {
+        (med.reminderTimes || []).forEach((time) => {
+          scheduleItems.push({ time, med });
+        });
+      });
+      scheduleItems.sort((a, b) => a.time.localeCompare(b.time));
+
+      return `
+        ${topBarHtml("جدول الأدوية اليومي", "patient_home")}
+        <div class="p-4 space-y-3 flex-1">
+          ${scheduleItems.length === 0 ? `
+            <div class="bg-white rounded-3xl p-8 text-center shadow-sm">
+              <p class="text-lg font-bold text-gray-700">لا توجد مواعيد مجدولة حالياً.</p>
+            </div>
+          ` : scheduleItems.map((item) => `
+            <div class="bg-white rounded-2xl p-4 shadow-sm flex items-center justify-between border border-gray-100">
+              <div>
+                <h3 class="text-xl font-bold text-gray-900">${escapeHtml(item.med.name)}</h3>
+                <p class="text-base text-gray-600">${escapeHtml(item.med.dosageText)}</p>
+              </div>
+              <span class="px-4 py-2 rounded-xl bg-brand-soft text-brand-dark text-lg font-extrabold" dir="ltr">${escapeHtml(item.time)}</span>
+            </div>
+          `).join("")}
+        </div>
+      `;
+    }
+
+    // --- SCREEN 10: Medication Reminder (Critical Elderly Confirmation Screen) ---
+    function renderMedicationReminder() {
+      const ev = state.doseEvents.find((e) => e.id === state.activeReminderEventId);
+      if (!ev) {
+        return `
+          ${topBarHtml("تذكير الدواء", "patient_home")}
+          <div class="p-6 text-center space-y-4">
+            <p class="text-lg font-bold text-gray-700">لا يوجد تذكير نشط حالياً.</p>
+            <button data-nav="patient_home" class="w-full min-h-[54px] rounded-2xl bg-brand text-white font-bold text-lg">العودة للرئيسية</button>
+          </div>
+        `;
+      }
+
+      const remaining = Math.max(0, (ev.timeoutAt || Date.now()) - Date.now());
+      const mins = Math.floor(remaining / 60000);
+      const secs = Math.floor((remaining % 60000) / 1000);
+      const countdownStr = `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+
+      return `
+        <div class="flex-1 bg-surface-bg p-6 flex flex-col justify-between items-center text-center">
+          <div class="w-full pt-4 flex flex-col items-center">
+            <div class="relative mb-5">
+              <div class="absolute inset-0 rounded-full bg-brand/25 pulse-ring"></div>
+              <div class="relative w-24 h-24 rounded-full bg-brand-soft text-brand flex items-center justify-center shadow-sm">
+                <svg class="w-12 h-12" fill="currentColor" viewBox="0 0 24 24"><path d="M12 22c1.1 0 2-.9 2-2h-4c0 1.1.9 2 2 2zm6-6v-5c0-3.07-1.63-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.64 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg>
+              </div>
+            </div>
+
+            <h1 class="text-3xl font-extrabold text-brand mb-4">حان موعد دوائك الآن</h1>
+
+            <div class="w-full bg-white rounded-3xl p-6 shadow-md border border-gray-100 space-y-2">
+              <h2 class="text-2xl font-extrabold text-gray-900">${escapeHtml(ev.medicationName)}</h2>
+              <p class="text-xl font-bold text-gray-700">الجرعة الموصوفة: ${escapeHtml(ev.dosageText)}</p>
+              <p class="text-base text-gray-500">الموعد المحدد: ${escapeHtml(ev.scheduledTimeLabel)}</p>
+              <div class="pt-3">
+                <span class="inline-block px-4 py-1.5 rounded-xl bg-amber-50 text-status-pending font-bold text-base">
+                  الوقت المتبقي قبل تنبيه العائلة: <span id="reminder-countdown" dir="ltr">${countdownStr}</span>
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div class="w-full space-y-3 pt-6 pb-2">
+            <p class="text-base text-gray-700 font-semibold">
+              اضغط على الزر الأخضر الكبير لتأكيد الجرعة وإلغاء تنبيه العائلة.
+            </p>
+            <button id="confirm-taken-btn" data-event-id="${ev.id}" class="w-full min-h-[84px] rounded-3xl bg-brand text-white text-3xl font-extrabold shadow-xl active:scale-95 transition flex items-center justify-center gap-3">
+              <svg class="w-9 h-9" fill="currentColor" viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
+              <span>أخذت الدواء</span>
+            </button>
+            <button id="qa-fast-forward-btn" data-event-id="${ev.id}" class="w-full min-h-[46px] rounded-xl text-sm font-bold text-status-unconfirmed bg-red-50 active:scale-95 transition">
+              اختبار: تسريع انتهاء مهلة ١٥ دقيقة بدون تأكيد
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    // --- SCREEN 11: Medication Confirmation ---
+    function renderMedicationConfirmed() {
+      const ev = state.doseEvents.find((e) => e.id === state.lastConfirmedEventId);
+      return `
+        <div class="flex-1 bg-surface-bg p-8 flex flex-col items-center justify-center text-center space-y-5">
+          <div class="w-28 h-28 rounded-full bg-green-100 text-status-confirmed flex items-center justify-center">
+            <svg class="w-16 h-16" fill="currentColor" viewBox="0 0 24 24"><path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>
+          </div>
+          <h1 class="text-3xl font-extrabold text-status-confirmed">تم التأكيد بنجاح</h1>
+          <p class="text-lg text-gray-800 leading-relaxed">
+            تم تسجيل تأكيد جرعة <strong class="text-brand">${escapeHtml(ev?.medicationName || "الدواء")}</strong>
+            في الساعة <strong>${formatArabicTime(ev?.confirmedAt || Date.now())}</strong>، وتم إلغاء تنبيه العائلة لهذه الجرعة.
+          </p>
+          <button data-nav="patient_home" class="w-full min-h-[58px] rounded-2xl bg-brand text-white text-xl font-bold shadow-md active:scale-[0.98] transition mt-4">
+            العودة للرئيسية
+          </button>
+        </div>
+      `;
+    }
+
+    // --- SCREEN 12: Family Dashboard ---
+    function renderFamilyDashboard() {
+      const user = state.currentUser;
+      const myLinks = state.familyLinks.filter((l) => l.familyUid === user.id);
+      const approvedLinks = myLinks.filter((l) => l.status === "APPROVED");
+
+      if (!state.selectedFamilyPatientId && approvedLinks.length > 0) {
+        state.selectedFamilyPatientId = approvedLinks[0].patientId;
+      }
+
+      const activeLink = approvedLinks.find((l) => l.patientId === state.selectedFamilyPatientId) || approvedLinks[0];
+      const patientMeds = activeLink ? state.medications.filter((m) => m.patientId === activeLink.patientId) : [];
+      const patientDoses = activeLink
+        ? state.doseEvents.filter((e) => e.patientId === activeLink.patientId).sort((a, b) => (b.scheduledAt || 0) - (a.scheduledAt || 0))
+        : [];
+      const patientAlerts = activeLink
+        ? state.alerts.filter((a) => a.patientId === activeLink.patientId).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+        : [];
+      const lastConfirmed = patientDoses.find((d) => d.status === "CONFIRMED");
+
+      const profileBtn = `
+        <button data-nav="profile" class="w-11 h-11 rounded-2xl bg-white/15 flex items-center justify-center active:scale-95 transition" aria-label="الملف الشخصي">
+          <svg class="w-6 h-6" fill="currentColor" viewBox="0 0 24 24"><path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/></svg>
+        </button>`;
+
+      return `
+        ${topBarHtml("لوحة متابعة العائلة", null, profileBtn)}
+        <div class="p-4 space-y-4 flex-1 pb-10">
+          <!-- Mandatory Safety Disclaimer -->
+          <div class="bg-amber-50 border border-amber-300 rounded-2xl p-4 text-sm font-bold text-amber-900 leading-relaxed">
+            حالة «لم يتم التأكيد» تعني فقط أن المريض لم يضغط على زر التأكيد في التطبيق، ولا تثبت أنه لم يتناول دواءه. يرجى التواصل معه للاطمئنان.
+          </div>
+
+          ${approvedLinks.length > 1 ? `
+            <div class="flex gap-2 overflow-x-auto pb-1">
+              ${approvedLinks.map((l) => `
+                <button data-switch-patient="${l.patientId}" class="px-4 py-2.5 rounded-xl font-bold text-base shrink-0 ${l.patientId === activeLink?.patientId ? "bg-brand text-white" : "bg-white text-gray-800 border border-gray-200"}">
+                  ${escapeHtml(l.patientName)}
+                </button>
+              `).join("")}
+            </div>
+          ` : ""}
+
+          ${!activeLink ? `
+            <div class="bg-white rounded-3xl p-6 text-center shadow-sm space-y-4">
+              <h2 class="text-xl font-extrabold text-gray-900">لا يوجد مريض معتمد حالياً</h2>
+              <p class="text-base text-gray-600">اربط حسابك بحساب المريض باستخدام رمز الدعوة وانتظر موافقة المريض الصريحة.</p>
+              ${myLinks.some((l) => l.status === "PENDING_APPROVAL") ? `
+                <p class="text-sm font-bold text-status-pending bg-amber-50 p-3 rounded-xl">لديك طلب ربط بانتظار موافقة المريض.</p>
+              ` : ""}
+              <button data-nav="family_connect" class="w-full min-h-[56px] rounded-2xl bg-brand text-white text-lg font-bold shadow">
+                ربط حساب مريض برمز دعوة
+              </button>
+            </div>
+          ` : `
+            <div class="bg-white rounded-3xl p-5 shadow-sm border border-gray-100 space-y-1.5">
+              <h2 class="text-xl font-extrabold text-brand">المريض: ${escapeHtml(activeLink.patientName)}</h2>
+              <p class="text-base text-gray-700">آخر تأكيد مسجّل: <strong>${lastConfirmed ? formatArabicDateTime(lastConfirmed.confirmedAt) : "لا يوجد تأكيد بعد"}</strong></p>
+              <p class="text-sm text-gray-500">عدد الأدوية المجدولة: ${patientMeds.length}</p>
+            </div>
+
+            <!-- Scheduled Medications -->
+            <div class="space-y-2">
+              <h3 class="text-lg font-extrabold text-gray-900">الأدوية والمواعيد</h3>
+              ${patientMeds.length === 0 ? `<p class="text-base text-gray-600 bg-white p-4 rounded-2xl">لا توجد أدوية مضافة بعد.</p>` : patientMeds.map((m) => `
+                <div class="bg-white rounded-2xl p-4 shadow-sm flex items-center justify-between">
+                  <div>
+                    <p class="text-lg font-bold text-gray-900">${escapeHtml(m.name)}</p>
+                    <p class="text-sm text-gray-600">${escapeHtml(m.dosageText)}</p>
+                  </div>
+                  <span class="text-sm font-bold text-brand bg-brand-soft px-3 py-1.5 rounded-xl">${escapeHtml((m.reminderTimes || []).join(" ، "))}</span>
+                </div>
+              `).join("")}
+            </div>
+
+            <!-- Dose Statuses -->
+            <div class="space-y-2">
+              <h3 class="text-lg font-extrabold text-gray-900">حالة الجرعات</h3>
+              ${patientDoses.length === 0 ? `<p class="text-base text-gray-600 bg-white p-4 rounded-2xl">لا توجد جرعات مسجلة حتى الآن.</p>` : patientDoses.slice(0, 8).map((d) => `
+                <div class="bg-white rounded-2xl p-4 shadow-sm flex items-center justify-between gap-2">
+                  <div>
+                    <p class="text-lg font-bold text-gray-900">${escapeHtml(d.medicationName)}</p>
+                    <p class="text-sm text-gray-600">الموعد: ${formatArabicTime(d.scheduledAt)}</p>
+                    ${d.confirmedAt ? `<p class="text-sm text-status-confirmed font-semibold">تأكيد: ${formatArabicTime(d.confirmedAt)}</p>` : ""}
+                  </div>
+                  ${statusBadgeHtml(d.status)}
+                </div>
+              `).join("")}
+            </div>
+
+            <!-- Previous Family Alerts -->
+            <div class="space-y-2">
+              <h3 class="text-lg font-extrabold text-gray-900">تنبيهات العائلة السابقة</h3>
+              ${patientAlerts.length === 0 ? `<p class="text-base text-gray-600 bg-white p-4 rounded-2xl">لا توجد تنبيهات سابقة.</p>` : patientAlerts.map((a) => `
+                <div class="bg-red-50 border border-red-200 rounded-2xl p-4 space-y-1.5">
+                  <p class="text-base font-bold text-gray-900">${escapeHtml(a.message)}</p>
+                  <p class="text-xs font-semibold text-gray-600">${formatArabicDateTime(a.createdAt)}</p>
+                  <p class="text-xs font-bold text-status-unconfirmed">${escapeHtml(a.deliveryStatus)}</p>
+                </div>
+              `).join("")}
+            </div>
+          `}
+
+          <div class="grid grid-cols-3 gap-2 pt-2">
+            <button data-nav="family_connect" class="min-h-[52px] rounded-2xl bg-white border border-gray-300 font-bold text-base text-gray-800">ربط مريض</button>
+            <button data-nav="history" class="min-h-[52px] rounded-2xl bg-white border border-gray-300 font-bold text-base text-gray-800">السجل</button>
+            <button data-nav="notification_settings" class="min-h-[52px] rounded-2xl bg-brand text-white font-bold text-base">التنبيهات</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // --- SCREEN 13: Family Account Connection ---
+    function renderFamilyConnect() {
+      return `
+        ${topBarHtml("ربط حساب المريض", "family_dashboard")}
+        <form id="family-connect-form" class="p-5 space-y-4 flex-1">
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">رمز الدعوة من حساب المريض</label>
+            <input name="code" required dir="ltr" placeholder="ABCD-1234" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-xl font-bold text-center tracking-widest uppercase focus:outline-none focus:border-brand" />
+          </div>
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">رقم هاتفك مع رمز الدولة</label>
+            <input name="phone" required dir="ltr" value="${escapeHtml(state.currentUser?.phone || "")}" placeholder="+966500000000" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg text-right focus:outline-none focus:border-brand" />
+          </div>
+          <label class="flex items-start gap-3 bg-white p-4 rounded-2xl border border-gray-200 cursor-pointer">
+            <input name="whatsappConsent" type="checkbox" class="w-6 h-6 mt-0.5 accent-brand" />
+            <span class="text-base font-semibold text-gray-800">أوافق صراحةً على استلام تنبيهات «دوائي معك» عبر تطبيق واتساب عند تفعيل الخدمة.</span>
+          </label>
+          <button type="submit" class="w-full min-h-[58px] rounded-2xl bg-brand text-white text-xl font-bold shadow-md active:scale-[0.98] transition">
+            إرسال طلب الربط للمريض
+          </button>
+        </form>
+      `;
+    }
+
+    // --- SCREEN 14: Invitation Code & Family Approvals (Patient) ---
+    function renderInvitationCode() {
+      const user = state.currentUser;
+      const myLinks = state.familyLinks.filter((l) => l.patientId === user.id);
+
+      return `
+        ${topBarHtml("ربط العائلة ورمز الدعوة", "patient_home")}
+        <div class="p-5 space-y-5 flex-1">
+          <div class="bg-white rounded-3xl p-5 shadow-sm text-center space-y-4 border border-gray-100">
+            <p class="text-base font-bold text-gray-800">شارك رمز الدعوة الآمن مع أحد أفراد عائلتك للارتباط بحسابك (يتطلب موافقتك الصريحة)</p>
+            ${state.generatedInviteCode ? `
+              <div class="bg-brand-soft rounded-2xl py-4 px-3">
+                <p class="text-3xl font-extrabold text-brand tracking-widest" dir="ltr">${escapeHtml(state.generatedInviteCode)}</p>
+              </div>
+            ` : ""}
+            <button id="generate-invite-btn" class="w-full min-h-[56px] rounded-2xl bg-brand text-white text-lg font-bold shadow active:scale-[0.98] transition">
+              إنشاء رمز دعوة جديد
+            </button>
+          </div>
+
+          <div class="space-y-3">
+            <h2 class="text-xl font-extrabold text-gray-900">أفراد العائلة وطلبات الموافقة</h2>
+            ${myLinks.length === 0 ? `
+              <p class="bg-white rounded-2xl p-5 text-center text-base text-gray-600">لا توجد طلبات ربط من العائلة حالياً.</p>
+            ` : myLinks.map((l) => `
+              <div class="bg-white rounded-2xl p-4 shadow-sm space-y-3 border border-gray-100">
+                <div class="flex items-center justify-between">
+                  <div>
+                    <h3 class="text-lg font-bold text-gray-900">${escapeHtml(l.familyName)}</h3>
+                    <p class="text-sm text-gray-600" dir="ltr">${escapeHtml(l.familyPhoneE164)}</p>
+                  </div>
+                  <span class="px-3 py-1 rounded-xl text-sm font-bold ${l.status === "APPROVED" ? "bg-green-100 text-status-confirmed" : l.status === "REVOKED" ? "bg-red-100 text-status-unconfirmed" : "bg-amber-100 text-status-pending"}">
+                    ${l.status === "APPROVED" ? "معتمد" : l.status === "REVOKED" ? "ملغى" : "بانتظار موافقتك"}
+                  </span>
+                </div>
+                <div class="flex gap-2">
+                  ${l.status !== "APPROVED" ? `<button data-approve-link="${l.id}" class="flex-1 min-h-[48px] rounded-xl bg-brand text-white font-bold text-base">موافقة</button>` : ""}
+                  ${l.status !== "REVOKED" ? `<button data-revoke-link="${l.id}" class="flex-1 min-h-[48px] rounded-xl bg-red-50 text-status-unconfirmed font-bold text-base">إلغاء الصلاحية</button>` : ""}
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    // --- SCREEN 15: Medication History (Daily / Weekly / Monthly) ---
+    function renderHistory() {
+      const user = state.currentUser;
+      const backTarget = user.role === "FAMILY" ? "family_dashboard" : "patient_home";
+      const targetPatientId = user.role === "FAMILY" ? state.selectedFamilyPatientId : user.id;
+
+      const daysMap = { DAILY: 1, WEEKLY: 7, MONTHLY: 30 };
+      const cutoff = Date.now() - daysMap[state.selectedHistoryPeriod] * 24 * 60 * 60 * 1000;
+      const events = state.doseEvents
+        .filter((e) => e.patientId === targetPatientId && (e.scheduledAt || 0) >= cutoff)
+        .sort((a, b) => (b.scheduledAt || 0) - (a.scheduledAt || 0));
+
+      return `
+        ${topBarHtml("سجل الأدوية", backTarget)}
+        <div class="p-4 space-y-4 flex-1">
+          <div class="grid grid-cols-3 gap-2 bg-white p-1.5 rounded-2xl shadow-sm">
+            ${[
+              { id: "DAILY", label: "يومي" },
+              { id: "WEEKLY", label: "أسبوعي" },
+              { id: "MONTHLY", label: "شهري" }
+            ].map((tab) => `
+              <button data-history-tab="${tab.id}" class="min-h-[46px] rounded-xl font-bold text-base transition ${state.selectedHistoryPeriod === tab.id ? "bg-brand text-white shadow-sm" : "text-gray-700"}">
+                ${tab.label}
+              </button>
+            `).join("")}
+          </div>
+
+          ${events.length === 0 ? `
+            <div class="bg-white rounded-3xl p-8 text-center shadow-sm">
+              <p class="text-lg font-bold text-gray-700">لا توجد سجلات في هذه الفترة.</p>
+            </div>
+          ` : events.map((ev) => `
+            <div class="bg-white rounded-2xl p-4 shadow-sm border border-gray-100 space-y-1.5">
+              <div class="flex items-center justify-between">
+                <h3 class="text-lg font-extrabold text-gray-900">${escapeHtml(ev.medicationName)}</h3>
+                ${statusBadgeHtml(ev.status)}
+              </div>
+              <p class="text-sm text-gray-600">الموعد المحدد: ${formatArabicDateTime(ev.scheduledAt)}</p>
+              ${ev.confirmedAt ? `<p class="text-sm font-bold text-status-confirmed">وقت التأكيد: ${formatArabicDateTime(ev.confirmedAt)}</p>` : ""}
+              <p class="text-xs font-semibold text-gray-500">
+                حالة تنبيه العائلة: ${ev.alertSent ? "تم تسجيل تنبيه داخل التطبيق" : ev.alertStatus === "CANCELLED" ? "تم إلغاء التنبيه بعد التأكيد" : "بانتظار المتابعة"}
+              </p>
+            </div>
+          `).join("")}
+        </div>
+      `;
+    }
+
+    // --- SCREEN 16: Notification Settings ---
+    function renderNotificationSettings() {
+      const user = state.currentUser;
+      const backTarget = user.role === "FAMILY" ? "family_dashboard" : "patient_home";
+      const link = user.role === "FAMILY"
+        ? state.familyLinks.find((l) => l.familyUid === user.id)
+        : state.familyLinks.find((l) => l.patientId === user.id);
+
+      const channel = link?.channels || "SMS";
+      const enabled = link ? link.notificationsEnabled !== false : true;
+      const whatsappConsent = Boolean(link?.whatsappConsent);
+
+      return `
+        ${topBarHtml("إعدادات الإشعارات والتنبيهات", backTarget)}
+        <form id="notif-settings-form" data-link-id="${link?.id || ""}" class="p-5 space-y-5 flex-1">
+          <div class="bg-white rounded-2xl p-4 shadow-sm flex items-center justify-between">
+            <span class="text-lg font-bold text-gray-900">تفعيل تنبيهات العائلة بعد ١٥ دقيقة</span>
+            <input name="enabled" type="checkbox" ${enabled ? "checked" : ""} class="w-7 h-7 accent-brand" />
+          </div>
+
+          <div>
+            <label class="block text-base font-bold text-gray-800 mb-1.5">رقم هاتف فرد العائلة (مع رمز الدولة)</label>
+            <input name="phone" dir="ltr" value="${escapeHtml(link?.familyPhoneE164 || user.phone || "")}" placeholder="+966500000000" class="w-full min-h-[54px] px-4 rounded-2xl border border-gray-300 bg-white text-lg text-right focus:outline-none focus:border-brand" />
+          </div>
+
+          <div class="bg-white rounded-2xl p-4 shadow-sm space-y-3">
+            <p class="text-lg font-bold text-gray-900">قناة التنبيه المفضلة</p>
+            ${[
+              { val: "SMS", label: "رسالة نصية SMS" },
+              { val: "WHATSAPP", label: "واتساب" },
+              { val: "BOTH", label: "رسالة نصية SMS وواتساب معاً" }
+            ].map((c) => `
+              <label class="flex items-center gap-3 cursor-pointer py-1">
+                <input type="radio" name="channel" value="${c.val}" ${channel === c.val ? "checked" : ""} class="w-5 h-5 accent-brand" />
+                <span class="text-base font-semibold text-gray-800">${c.label}</span>
+              </label>
+            `).join("")}
+          </div>
+
+          <label class="flex items-start gap-3 bg-white p-4 rounded-2xl shadow-sm cursor-pointer">
+            <input name="whatsappConsent" type="checkbox" ${whatsappConsent ? "checked" : ""} class="w-6 h-6 mt-0.5 accent-brand" />
+            <span class="text-base font-semibold text-gray-800">موافقة صريحة على استلام تنبيهات واتساب عند ربط الخادم الرسمي.</span>
+          </label>
+
+          <button type="submit" class="w-full min-h-[58px] rounded-2xl bg-brand text-white text-xl font-bold shadow-md active:scale-[0.98] transition">
+            حفظ إعدادات التنبيه
+          </button>
+        </form>
+      `;
+    }
+
+    // --- SCREEN 17: Profile ---
+    function renderProfile() {
+      const user = state.currentUser;
+      const backTarget = user.role === "FAMILY" ? "family_dashboard" : "patient_home";
+      return `
+        ${topBarHtml("الملف الشخصي", backTarget)}
+        <div class="p-5 space-y-4 flex-1">
+          <div class="bg-white rounded-3xl p-5 shadow-sm space-y-2 border border-gray-100">
+            <h2 class="text-2xl font-extrabold text-brand">${escapeHtml(user.fullName)}</h2>
+            <p class="text-base text-gray-700">البريد الإلكتروني: ${escapeHtml(user.email)}</p>
+            <p class="text-base text-gray-700">رقم الهاتف: <span dir="ltr">${escapeHtml(user.phone)}</span></p>
+            <p class="text-base font-bold text-brand-dark">نوع الحساب: ${user.role === "FAMILY" ? "حساب أحد أفراد العائلة" : "حساب مريض"}</p>
+          </div>
+
+          <button data-nav="notification_settings" class="w-full min-h-[56px] rounded-2xl bg-white border border-gray-200 shadow-sm text-right px-5 font-bold text-lg text-gray-900">
+            إعدادات الإشعارات والتنبيهات
+          </button>
+          <button data-nav="privacy_policy" class="w-full min-h-[56px] rounded-2xl bg-white border border-gray-200 shadow-sm text-right px-5 font-bold text-lg text-gray-900">
+            سياسة الخصوصية وحماية البيانات
+          </button>
+          <button data-nav="account_settings" class="w-full min-h-[56px] rounded-2xl bg-white border border-gray-200 shadow-sm text-right px-5 font-bold text-lg text-gray-900">
+            إعدادات الحساب وحذف البيانات
+          </button>
+        </div>
+      `;
+    }
+
+    // --- SCREEN 18: Privacy Policy ---
+    function renderPrivacyPolicy() {
+      return `
+        ${topBarHtml("سياسة الخصوصية", "profile")}
+        <div class="p-5 space-y-4 flex-1 text-base text-gray-800 leading-relaxed">
+          <div class="bg-white rounded-3xl p-5 shadow-sm space-y-3">
+            <h2 class="text-xl font-extrabold text-brand">سياسة الخصوصية لتطبيق «دوائي معك»</h2>
+            <p><strong>١. البيانات المجمعة:</strong> يجمع التطبيق بيانات الحساب وجدول الأدوية وأوقات التأكيد التي يدخلها المستخدم طوعاً لغرض التذكير والمتابعة العائلية فقط.</p>
+            <p><strong>٢. الموافقة الصريحة لمتابعة العائلة:</strong> لا يُسمح لأي فرد من العائلة بالاطلاع على جدول المريض إلا عبر رمز دعوة آمن وموافقة المريض الصريحة، ويمكن إلغاء الصلاحية في أي وقت.</p>
+            <p><strong>٣. خصوصية الرسائل والتنبيهات:</strong> لا تتضمن تنبيهات العائلة أسماء الأدوية أو تفاصيل طبية حساسة، ولا تُرسل رسائل واتساب إلا بعد موافقة المستلم الصريحة وربط الخادم الرسمي.</p>
+            <p><strong>٤. التشفير وحماية البيانات (GDPR):</strong> تُنقل البيانات عبر اتصال مشفر، ويحق للمستخدم الوصول إلى بياناته أو تعديلها أو حذف حسابه وجميع بياناته نهائياً في أي وقت من شاشة «إعدادات الحساب».</p>
+            <p><strong>٥. إخلاء المسؤولية الطبية:</strong> التطبيق أداة مساعدة للتذكير فقط ولا يقدم استشارات أو جرعات طبية، كما أن عدم الضغط على زر التأكيد لا يثبت عدم تناول الدواء فعلياً.</p>
+          </div>
+        </div>
+      `;
+    }
+
+    // --- SCREEN 19: Account Settings ---
+    function renderAccountSettings() {
+      return `
+        ${topBarHtml("إعدادات الحساب", "profile")}
+        <div class="p-5 space-y-4 flex-1">
+          <button id="signout-btn" class="w-full min-h-[58px] rounded-2xl bg-brand text-white text-xl font-bold shadow active:scale-[0.98] transition">
+            تسجيل الخروج
+          </button>
+          <button id="delete-account-btn" class="w-full min-h-[58px] rounded-2xl bg-red-50 border-2 border-status-unconfirmed text-status-unconfirmed text-xl font-bold active:scale-[0.98] transition">
+            حذف الحساب وجميع البيانات نهائياً
+          </button>
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 9. EVENT BINDINGS
+    // =========================================================================
+    function bindEvents() {
+      // Generic navigation buttons
+      document.querySelectorAll("[data-nav]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.tempMedImage = null;
+          navigate(btn.getAttribute("data-nav"));
+        });
+      });
+
+      // Role selection
+      document.querySelectorAll("[data-pick-role]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.selectedRegisterRole = btn.getAttribute("data-pick-role");
+          navigate("register");
+        });
+      });
+
+      // Register Form
+      const regForm = document.getElementById("register-form");
+      if (regForm) {
+        regForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(regForm);
+          const email = fd.get("email").toString().trim().toLowerCase();
+          if (state.users.some((u) => u.email.toLowerCase() === email)) {
+            showToast("هذا البريد الإلكتروني مسجل مسبقاً");
+            return;
+          }
+          const newUser = {
+            id: uid("usr"),
+            fullName: fd.get("fullName").toString().trim(),
+            phone: fd.get("phone").toString().trim(),
+            email,
+            password: fd.get("password").toString(),
+            role: state.selectedRegisterRole,
+            createdAt: Date.now()
+          };
+          await saveRecord("dawai_users", "users", newUser);
+          state.currentUser = newUser;
+          requestBrowserNotificationPermission();
+          showToast("تم إنشاء الحساب بنجاح");
+          navigate(newUser.role === "FAMILY" ? "family_dashboard" : "patient_home");
+        });
+      }
+
+      // Login Form
+      const loginForm = document.getElementById("login-form");
+      if (loginForm) {
+        loginForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          const fd = new FormData(loginForm);
+          const email = fd.get("email").toString().trim().toLowerCase();
+          const password = fd.get("password").toString();
+          const found = state.users.find((u) => u.email.toLowerCase() === email && u.password === password);
+          if (!found) {
+            showToast("البريد الإلكتروني أو كلمة المرور غير صحيحة");
+            return;
+          }
+          state.currentUser = found;
+          requestBrowserNotificationPermission();
+          showToast("أهلاً بعودتك، " + found.fullName);
+          navigate(found.role === "FAMILY" ? "family_dashboard" : "patient_home");
+        });
+      }
+
+      // Patient Home actions
+      document.querySelectorAll("[data-open-reminder]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.activeReminderEventId = btn.getAttribute("data-open-reminder");
+          navigate("medication_reminder");
+        });
+      });
+
+      document.querySelectorAll("[data-trigger-med]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const med = state.medications.find((m) => m.id === btn.getAttribute("data-trigger-med"));
+          if (med) triggerDoseReminder(med);
+        });
+      });
+
+      document.querySelectorAll("[data-edit-med]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.editingMedId = btn.getAttribute("data-edit-med");
+          state.tempMedImage = null;
+          navigate("edit_medication");
+        });
+      });
+
+      document.querySelectorAll("[data-delete-med]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const id = btn.getAttribute("data-delete-med");
+          showModal({
+            title: "حذف الدواء",
+            body: "هل أنت متأكد من حذف هذا الدواء من جدولك؟",
+            confirmText: "حذف",
+            cancelText: "إلغاء",
+            danger: true,
+            onConfirm: async () => {
+              await deleteRecord("dawai_medications", "medications", id);
+              showToast("تم حذف الدواء");
+              render();
+            }
+          });
+        });
+      });
+
+      // Add / Edit Medication Form
+      const imgInput = document.getElementById("med-image-input");
+      if (imgInput) {
+        imgInput.addEventListener("change", (e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          const reader = new FileReader();
+          reader.onload = () => {
+            state.tempMedImage = reader.result;
+            render();
+          };
+          reader.readAsDataURL(file);
+        });
+      }
+
+      const medForm = document.getElementById("med-form");
+      if (medForm) {
+        medForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(medForm);
+          const times = fd.get("reminderTimes").toString()
+            .split(",")
+            .map((t) => t.trim())
+            .filter((t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t));
+
+          const days = fd.getAll("days").map((d) => Number(d));
+          if (times.length === 0) {
+            showToast("يرجى إدخال وقت صحيح بصيغة ٢٤ ساعة مثل 08:00");
+            return;
+          }
+          if (days.length === 0) {
+            showToast("يرجى اختيار يوم واحد على الأقل");
+            return;
+          }
+
+          const existingId = medForm.getAttribute("data-med-id");
+          const existing = state.medications.find((m) => m.id === existingId);
+          const medRecord = {
+            id: existingId || uid("med"),
+            patientId: state.currentUser.id,
+            name: fd.get("name").toString().trim(),
+            dosageText: fd.get("dosageText").toString().trim(),
+            reminderTimes: times,
+            daysOfWeek: days,
+            startDate: fd.get("startDate").toString(),
+            endDate: fd.get("endDate").toString(),
+            notes: fd.get("notes").toString().trim(),
+            imageData: state.tempMedImage !== null ? state.tempMedImage : (existing?.imageData || "")
+          };
+
+          await saveRecord("dawai_medications", "medications", medRecord);
+          state.tempMedImage = null;
+          state.editingMedId = null;
+          showToast(existingId ? "تم تحديث بيانات الدواء" : "تم حفظ الدواء وجدولة التذكيرات");
+          navigate("patient_home");
+        });
+      }
+
+      // Reminder Screen Actions
+      const confirmBtn = document.getElementById("confirm-taken-btn");
+      if (confirmBtn) {
+        confirmBtn.addEventListener("click", () => {
+          confirmDoseTaken(confirmBtn.getAttribute("data-event-id"));
+        });
+      }
+
+      const qaFastBtn = document.getElementById("qa-fast-forward-btn");
+      if (qaFastBtn) {
+        qaFastBtn.addEventListener("click", () => {
+          handleDoseTimeout(qaFastBtn.getAttribute("data-event-id"));
+        });
+      }
+
+      // Family Dashboard Switcher
+      document.querySelectorAll("[data-switch-patient]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.selectedFamilyPatientId = btn.getAttribute("data-switch-patient");
+          render();
+        });
+      });
+
+      // Family Connect Form
+      const connectForm = document.getElementById("family-connect-form");
+      if (connectForm) {
+        connectForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(connectForm);
+          const rawCode = fd.get("code").toString().trim().toUpperCase();
+          const phone = fd.get("phone").toString().trim();
+          const whatsappConsent = fd.get("whatsappConsent") === "on";
+
+          const inv = state.invitations.find((i) => i.code === rawCode && !i.used);
+          if (!inv) {
+            showToast("رمز الدعوة غير صحيح أو تم استخدامه مسبقاً");
+            return;
+          }
+
+          const linkId = `${inv.patientId}_${state.currentUser.id}`;
+          await saveRecord("dawai_family_links", "familyLinks", {
+            id: linkId,
+            patientId: inv.patientId,
+            patientName: inv.patientName,
+            familyUid: state.currentUser.id,
+            familyName: state.currentUser.fullName,
+            familyPhoneE164: phone,
+            status: "PENDING_APPROVAL",
+            channels: whatsappConsent ? "BOTH" : "SMS",
+            whatsappConsent,
+            notificationsEnabled: true,
+            createdAt: Date.now()
+          });
+
+          await updateRecord("dawai_invitations", "invitations", inv.id, { used: true });
+          showToast("تم إرسال طلب الربط وبانتظار موافقة المريض");
+          navigate("family_dashboard");
+        });
+      }
+
+      // Generate Invite Code
+      const genInviteBtn = document.getElementById("generate-invite-btn");
+      if (genInviteBtn) {
+        genInviteBtn.addEventListener("click", async () => {
+          const code = generateSecureCode();
+          state.generatedInviteCode = code;
+          await saveRecord("dawai_invitations", "invitations", {
+            id: uid("inv"),
+            code,
+            patientId: state.currentUser.id,
+            patientName: state.currentUser.fullName,
+            used: false,
+            createdAt: Date.now()
+          });
+          showToast("تم إنشاء رمز دعوة آمن جديد");
+          render();
+        });
+      }
+
+      // Approve / Revoke Family Link
+      document.querySelectorAll("[data-approve-link]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await updateRecord("dawai_family_links", "familyLinks", btn.getAttribute("data-approve-link"), { status: "APPROVED" });
+          showToast("تمت الموافقة على متابعة فرد العائلة");
+          render();
+        });
+      });
+
+      document.querySelectorAll("[data-revoke-link]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await updateRecord("dawai_family_links", "familyLinks", btn.getAttribute("data-revoke-link"), { status: "REVOKED" });
+          showToast("تم إلغاء صلاحية المتابعة");
+          render();
+        });
+      });
+
+      // History Tabs
+      document.querySelectorAll("[data-history-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.selectedHistoryPeriod = btn.getAttribute("data-history-tab");
+          render();
+        });
+      });
+
+      // Notification Settings Form
+      const notifForm = document.getElementById("notif-settings-form");
+      if (notifForm) {
+        notifForm.addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const fd = new FormData(notifForm);
+          const linkId = notifForm.getAttribute("data-link-id");
+          const patch = {
+            familyPhoneE164: fd.get("phone").toString().trim(),
+            channels: fd.get("channel").toString(),
+            whatsappConsent: fd.get("whatsappConsent") === "on",
+            notificationsEnabled: fd.get("enabled") === "on"
+          };
+          if (linkId) {
+            await updateRecord("dawai_family_links", "familyLinks", linkId, patch);
+          }
+          showToast("تم حفظ إعدادات الإشعارات بنجاح");
+        });
+      }
+
+      // Account Settings
+      const signOutBtn = document.getElementById("signout-btn");
+      if (signOutBtn) {
+        signOutBtn.addEventListener("click", () => {
+          state.currentUser = null;
+          state.selectedFamilyPatientId = null;
+          state.generatedInviteCode = null;
+          showToast("تم تسجيل الخروج");
+          navigate("welcome");
+        });
+      }
+
+      const deleteAccBtn = document.getElementById("delete-account-btn");
+      if (deleteAccBtn) {
+        deleteAccBtn.addEventListener("click", () => {
+          showModal({
+            title: "تأكيد حذف الحساب",
+            body: "سيتم حذف حسابك وجميع بيانات الأدوية والتأكيدات المرتبطة به نهائياً. هل تريد المتابعة؟",
+            confirmText: "حذف نهائي",
+            cancelText: "إلغاء",
+            danger: true,
+            onConfirm: async () => {
+              const myId = state.currentUser.id;
+              for (const m of state.medications.filter((x) => x.patientId === myId)) {
+                await deleteRecord("dawai_medications", "medications", m.id);
+              }
+              for (const ev of state.doseEvents.filter((x) => x.patientId === myId)) {
+                await deleteRecord("dawai_dose_events", "doseEvents", ev.id);
+              }
+              for (const l of state.familyLinks.filter((x) => x.patientId === myId || x.familyUid === myId)) {
+                await deleteRecord("dawai_family_links", "familyLinks", l.id);
+              }
+              await deleteRecord("dawai_users", "users", myId);
+              state.currentUser = null;
+              showToast("تم حذف الحساب وجميع البيانات نهائياً");
+              navigate("welcome");
+            }
+          });
+        });
+      }
+    }
+
+    // =========================================================================
+    // 10. BOOTSTRAP
+    // =========================================================================
+    window.addEventListener("load", async () => {
+      render(); // Show Splash screen immediately
+      await initCloud();
+      startBackgroundLoops();
+      setTimeout(() => {
+        if (state.screen === "splash") {
+          navigate(state.currentUser ? (state.currentUser.role === "FAMILY" ? "family_dashboard" : "patient_home") : "welcome");
+        }
+      }, 1300);
+    });
+  </script>
+</body>
+</html>
